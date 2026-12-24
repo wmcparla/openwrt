@@ -2943,6 +2943,30 @@ static int rtpcs_930x_sds_rxcal_dac_release_tap1(struct rtpcs_serdes *sds)
 	return 0;
 }
 
+/*
+ * TAP0 was locked while the other TAPs were held at 0. On a DAC it may have run to
+ * its limit then, which leaves block errors. With the others adapted it settles lower.
+ */
+static int rtpcs_930x_sds_rxcal_dac_tap0_readapt(struct rtpcs_serdes *sds)
+{
+	int tap0, ret;
+
+	ret = rtpcs_930x_sds_rxeq_tap_set_adapt(sds, 0, true);
+	if (ret < 0)
+		return ret;
+	msleep(100);
+
+	ret = rtpcs_930x_sds_rxeq_tap_get(sds, 0, &tap0, NULL);
+	if (ret < 0)
+		return ret;
+
+	ret = rtpcs_930x_sds_rxeq_tap_set_value(sds, 0, tap0, 0);
+	if (ret < 0)
+		return ret;
+
+	return rtpcs_930x_sds_rxeq_tap_set_adapt(sds, 0, false);
+}
+
 static int rtpcs_930x_sds_check_calibration(struct rtpcs_serdes *sds,
 					    enum rtpcs_sds_mode hw_mode)
 {
@@ -3039,6 +3063,10 @@ static int rtpcs_930x_sds_rx_calibrate(struct rtpcs_serdes *sds)
 
 		if (rtpcs_930x_sds_is_dac(sds, sds->hw_mode)) {
 			ret = rtpcs_930x_sds_rxcal_dac_release_tap1(sds);
+			if (ret < 0)
+				return ret;
+
+			ret = rtpcs_930x_sds_rxcal_dac_tap0_readapt(sds);
 			if (ret < 0)
 				return ret;
 		}
