@@ -27,6 +27,8 @@
 #define RTPCS_RXCAL_RETRY_MS			1000
 #define RTPCS_RXCAL_XSG_MAX_ERR_DELTA		100
 #define RTPCS_RXCAL_XSG_ERR_SATURATION		0xffff00
+#define RTPCS_RXCAL_DAC_CHECK_MS		300
+#define RTPCS_RXCAL_DAC_MAX_ERRORS		2
 #define RTPCS_RXMON_POLL_MS			500
 #define RTPCS_RXMON_DOWN_SAMPLES		3
 #define RTPCS_RXMON_RECOVERY_MS			30000
@@ -2674,6 +2676,13 @@ static int rtpcs_930x_sds_rxeq_tap_get(struct rtpcs_serdes *sds, unsigned int ta
 	return 0;
 }
 
+static bool rtpcs_930x_sds_is_dac(struct rtpcs_serdes *sds, enum rtpcs_sds_mode hw_mode)
+{
+	return hw_mode == RTPCS_SDS_MODE_10GBASER &&
+	       (sds->attachment == RTPCS_SDS_ATTACH_DAC_SHORT ||
+		sds->attachment == RTPCS_SDS_ATTACH_DAC_LONG);
+}
+
 static void rtpcs_930x_sds_rxcal_init(struct rtpcs_serdes *sds, enum rtpcs_sds_mode hw_mode)
 {
 	bool fiber = sds->attachment == RTPCS_SDS_ATTACH_FIBER;
@@ -2912,9 +2921,32 @@ static void rtpcs_930x_sds_rxeq_dfe_disable(struct rtpcs_serdes *sds)
 	usleep_range(10000, 11000);
 }
 
+/*
+ * On a DAC, TAP1 can stay at 0 after the adaptation above, which leaves a steady
+ * rate of block errors. Raising this undocumented field (0x0a for a DAC, 0x1f for
+ * fiber) for a moment lets TAP1 adapt; it keeps its value when the field is restored.
+ */
+static int rtpcs_930x_sds_rxcal_dac_release_tap1(struct rtpcs_serdes *sds)
+{
+	int ret;
+
+	ret = rtpcs_sds_write_bits(sds, PAGE_ANA_10G, 0x03, 13, 8, 0x14);
+	if (ret < 0)
+		return ret;
+	msleep(100);
+
+	ret = rtpcs_sds_write_bits(sds, PAGE_ANA_10G, 0x03, 13, 8, 0x0a);
+	if (ret < 0)
+		return ret;
+	msleep(50);
+
+	return 0;
+}
+
 static int rtpcs_930x_sds_check_calibration(struct rtpcs_serdes *sds,
 					    enum rtpcs_sds_mode hw_mode)
 {
+	bool dac = rtpcs_930x_sds_is_dac(sds, hw_mode);
 	u32 errors1, errors2;
 	int link, ret;
 
@@ -2926,7 +2958,11 @@ static int rtpcs_930x_sds_check_calibration(struct rtpcs_serdes *sds,
 		return ret;
 	errors1 = ret;
 
-	usleep_range(1000, 2000);
+	/* A badly equalized DAC has too few errors to show in a millisecond. */
+	if (dac)
+		msleep(RTPCS_RXCAL_DAC_CHECK_MS);
+	else
+		usleep_range(1000, 2000);
 	ret = rtpcs_93xx_sds_sym_err_get(sds, hw_mode);
 	if (ret < 0)
 		return ret;
@@ -2959,9 +2995,9 @@ static int rtpcs_930x_sds_check_calibration(struct rtpcs_serdes *sds,
 		}
 		break;
 	default:
-		if (errors2 > 0) {
-			dev_dbg(sds->ctrl->dev, "SerDes %u: symbol errors %u (expected 0)\n",
-				sds->id, errors2);
+		if (errors2 > (dac ? RTPCS_RXCAL_DAC_MAX_ERRORS : 0)) {
+			dev_dbg(sds->ctrl->dev, "SerDes %u: symbol errors %u (max %u)\n",
+				sds->id, errors2, dac ? RTPCS_RXCAL_DAC_MAX_ERRORS : 0);
 			return -EIO;
 		}
 		break;
@@ -2999,6 +3035,12 @@ static int rtpcs_930x_sds_rx_calibrate(struct rtpcs_serdes *sds)
 			rtpcs_930x_sds_rxeq_dfe_disable(sds);
 			rtpcs_930x_sds_rxcal_vth_tap0_adapt_lock(sds);
 			rtpcs_930x_sds_rxeq_dfe_taps_adapt(sds);
+		}
+
+		if (rtpcs_930x_sds_is_dac(sds, sds->hw_mode)) {
+			ret = rtpcs_930x_sds_rxcal_dac_release_tap1(sds);
+			if (ret < 0)
+				return ret;
 		}
 	}
 
